@@ -1,9 +1,10 @@
 #!/usr/bin/env python
 
-from pytest import raises
+from pytest import mark, raises
 from msgpack import packb, unpackb, Unpacker, FormatError, StackError, OutOfData
 
 import datetime
+import sys
 
 
 class DummyException(Exception):
@@ -28,6 +29,22 @@ def test_raise_from_object_hook():
         unpackb,
         packb({"fizz": {"buzz": "spam"}}),
         object_pairs_hook=hook,
+    )
+
+    up = Unpacker(object_hook=hook)
+
+    def up_unpack(x):
+        up.feed(x)
+        return up.unpack()
+
+    raises(DummyException, up_unpack, packb({}))
+    raises(DummyException, up_unpack, packb({"fizz": "buzz"}))
+    raises(DummyException, up_unpack, packb({"fizz": "buzz"}))
+    raises(DummyException, up_unpack, packb({"fizz": {"buzz": "spam"}}))
+    raises(
+        DummyException,
+        up_unpack,
+        packb({"fizz": {"buzz": "spam"}}),
     )
 
 
@@ -60,3 +77,55 @@ def test_strict_map_key():
     packed = packb(invalid, use_bin_type=True)
     with raises(ValueError):
         unpackb(packed, raw=False, strict_map_key=True)
+
+
+def test_unpacker_should_not_crash_after_exception():
+    up = Unpacker()  # default: strict_map_key=True
+    up.feed(b"\x83\x73\xc4\x00")  # fixmap(3): int key (rejected) + empty bin8
+    try:
+        up.unpack()  # ValueError: int is not allowed for map key ...
+    except Exception:
+        pass
+    up.skip()  # SIGSEGV (resumes from a corrupt parser context)
+
+
+def test_unpacker_does_not_resume_map_after_hook_exception():
+    # A failing object_hook must not leave the half-finished map, and the
+    # map key it already handed over to the dict, in the Unpacker's context.
+    # Resuming it re-inserts (and releases again) that stale key.
+    calls = []
+
+    def hook(obj):
+        calls.append(obj)
+        if len(calls) == 1:
+            raise DummyException
+        return obj
+
+    up = Unpacker(object_hook=hook, raw=True)
+    up.feed(packb({b"fizz": b"buzz"}, use_bin_type=True))
+    with raises(DummyException):
+        up.unpack()
+
+    up.feed(packb({b"spam": b"eggs"}, use_bin_type=True))
+    assert list(up)[-1] == {b"spam": b"eggs"}
+
+
+@mark.skipif(
+    "not hasattr(sys, 'getrefcount') == True",
+    reason="sys.getrefcount() is needed to pass this test",
+)
+def test_unpacker_skip_error_keeps_previous_objects():
+    up = Unpacker()
+    up.feed(packb([[1]]))
+    obj = up.unpack()
+    inner = obj[0]
+    refcnt = sys.getrefcount(inner)
+
+    up.feed(b"\x91\x91\xc1")  # nested fixarray(len=1) [ (undefined tag) ]
+    with raises(FormatError):
+        up.skip()
+
+    # Cleaning up after the failed skip() must not release objects handed
+    # out by an earlier unpack().
+    assert sys.getrefcount(inner) == refcnt
+    assert obj == [[1]]
